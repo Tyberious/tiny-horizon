@@ -1,0 +1,5 @@
+# Keep the vendor app, settings and assets below 0xec0000 untouched.
+# Name,    Type, SubType, Offset,   Size
+horizon,   app,  factory, 0xec0000, 0x120000
+nvs,       data, nvs,     0xfe0000, 0x6000
+coredump,  data, coredump,0xff0000, 0x10000
