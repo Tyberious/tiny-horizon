@@ -1,5 +1,4 @@
 using System;
-using System.Drawing;
 using System.IO;
 using System.IO.Ports;
 using System.Runtime.InteropServices;
@@ -20,21 +19,6 @@ internal class Horizon {
     [StructLayout(LayoutKind.Sequential)] struct Load {public uint gpu, memory;}
     [DllImport("kernel32")] static extern bool GetSystemTimes(out ulong idle,out ulong kernel,out ulong user);
     [DllImport("kernel32")] static extern bool GlobalMemoryStatusEx(ref Memory m);
-    [DllImport("user32.dll")] static extern bool DestroyIcon(IntPtr h);
-    static Icon TrayIcon() {
-        using(Bitmap b=new Bitmap(32,32))
-        using(Graphics g=Graphics.FromImage(b)) {
-            g.SmoothingMode=System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
-            g.FillEllipse(Brushes.MidnightBlue,0,0,31,31);
-            g.FillEllipse(Brushes.PeachPuff,11,5,13,13);
-            g.FillPolygon(Brushes.Turquoise,new Point[]{new Point(2,21),new Point(12,11),
-                new Point(19,19),new Point(24,14),new Point(30,21)});
-            g.FillRectangle(Brushes.White,8,24,16,2);
-            IntPtr h=b.GetHicon();
-            try { return (Icon)Icon.FromHandle(h).Clone(); }
-            finally { DestroyIcon(h); }
-        }
-    }
     [DllImport("nvml.dll")] static extern int nvmlInit_v2();
     [DllImport("nvml.dll")] static extern int nvmlShutdown();
     [DllImport("nvml.dll")] static extern int nvmlDeviceGetHandleByIndex_v2(uint index,out IntPtr device);
@@ -46,8 +30,11 @@ internal class Horizon {
     static IntPtr gpu;
     static bool nvml;
     static uint sequence;
-    static string deviceId, location;
-    static volatile string status="Looking for the display";
+    internal static volatile LinkSettings Active;
+    internal static volatile string Status="Looking for the display";
+    internal static volatile string WeatherStatus="Weather off";
+    static readonly AutoResetEvent weatherChanged=new AutoResetEvent(false);
+    static readonly AutoResetEvent deviceChanged=new AutoResetEvent(false);
     static readonly ManualResetEvent quit = new ManualResetEvent(false);
     static readonly string folder=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"ESP32LCD");
     static readonly string statusFile=Path.Combine(folder,"status.txt");
@@ -96,61 +83,118 @@ internal class Horizon {
         if(v==null) throw new InvalidDataException();
         return Convert.ToInt32(v,CultureInfo.InvariantCulture);
     }
-    static string Fetch() {
+    internal static string Fetch(string location) {
         string url="https://api.open-meteo.com/v1/forecast?"+location+
             "&current=temperature_2m,weather_code,is_day&daily=weather_code,temperature_2m_max,temperature_2m_min"+
             "&temperature_unit=fahrenheit&timezone=auto&forecast_days=4";
+        var json=Request(url);
+        var current=(Dictionary<string,object>)json["current"];
+        var daily=(Dictionary<string,object>)json["daily"];
+        var codes=(System.Collections.IList)daily["weather_code"];
+        var high=(System.Collections.IList)daily["temperature_2m_max"];
+        var low=(System.Collections.IList)daily["temperature_2m_min"];
+        var date=DateTime.Parse((string)current["time"],CultureInfo.InvariantCulture);
+        string message="WX1 "+Number(current["temperature_2m"])+" "+Number(current["weather_code"])+
+            " "+Number(current["is_day"])+" "+(int)date.DayOfWeek;
+        for(int i=0;i<4;i++) {
+            if(i>0) message+=" "+Number(codes[i]);
+            message+=" "+Number(high[i])+" "+Number(low[i]);
+        }
+        return Checksum(message);
+    }
+    static Dictionary<string,object> Request(string url) {
         var req=(HttpWebRequest)WebRequest.Create(url);
-        req.Timeout=10000;req.ReadWriteTimeout=10000;req.UserAgent="Tiny-Horizon-Link/1.0";
+        req.Timeout=10000;
+        req.ReadWriteTimeout=10000;
+        req.UserAgent="Tiny-Horizon-Link/1.1";
         req.AllowAutoRedirect=false;
         using(var response=req.GetResponse())
-        using(var reader=new StreamReader(response.GetResponseStream())) {
-            var json=new JavaScriptSerializer().Deserialize<Dictionary<string,object>>(reader.ReadToEnd());
-            var current=(Dictionary<string,object>)json["current"];
-            var daily=(Dictionary<string,object>)json["daily"];
-            var codes=(System.Collections.IList)daily["weather_code"];
-            var high=(System.Collections.IList)daily["temperature_2m_max"];
-            var low=(System.Collections.IList)daily["temperature_2m_min"];
-            var date=DateTime.Parse((string)current["time"],CultureInfo.InvariantCulture);
-            string message="WX1 "+Number(current["temperature_2m"])+" "+Number(current["weather_code"])+
-                " "+Number(current["is_day"])+" "+(int)date.DayOfWeek;
-            for(int i=0;i<4;i++) {
-                if(i>0) message+=" "+Number(codes[i]);
-                message+=" "+Number(high[i])+" "+Number(low[i]);
-            }
-            return Checksum(message);
-        }
+        using(var reader=new StreamReader(response.GetResponseStream()))
+            return new JavaScriptSerializer().Deserialize<Dictionary<string,object>>(reader.ReadToEnd());
     }
+
+    internal sealed class PlaceResult {
+        public string Name, Latitude, Longitude;
+        public override string ToString() { return Name; }
+    }
+    internal static List<PlaceResult> Search(string query) {
+        string url="https://geocoding-api.open-meteo.com/v1/search?count=10&language=en&name="+Uri.EscapeDataString(query);
+        var json=Request(url);
+        var results=new List<PlaceResult>();
+        if(!json.ContainsKey("results")) return results;
+        foreach(Dictionary<string,object> item in (System.Collections.IList)json["results"]) {
+            string lat=Convert.ToString(item["latitude"],CultureInfo.InvariantCulture);
+            string lon=Convert.ToString(item["longitude"],CultureInfo.InvariantCulture);
+            if(!LinkSettings.ValidCoordinates(lat,lon)) continue;
+            var parts=new List<string>();
+            foreach(string key in new[]{"name","admin1","country_code"}) {
+                if(item.ContainsKey(key) && !parts.Contains((string)item[key])) parts.Add((string)item[key]);
+            }
+            results.Add(new PlaceResult {Name=String.Join(", ",parts),Latitude=lat,Longitude=lon});
+        }
+        return results;
+    }
+
     static void ForecastWorker() {
+        WaitHandle[] signals={quit,weatherChanged};
         while(!quit.WaitOne(0)) {
-            int minutes=15;
-            try {
-                string data=Fetch();
-                lock(weatherLock) {forecast=data;received=DateTime.UtcNow;}
-            } catch(Exception) {minutes=2;}
-            quit.WaitOne(TimeSpan.FromMinutes(minutes));
+            string query=Active.LocationQuery;
+            int wait=Timeout.Infinite;
+            if(query!=null) {
+                try {
+                    string data=Fetch(query);
+                    lock(weatherLock) {
+                        if(query==Active.LocationQuery) {
+                            forecast=data;
+                            received=DateTime.UtcNow;
+                            WeatherStatus="Updated "+received.ToLocalTime().ToShortTimeString();
+                        }
+                    }
+                    wait=15*60000;
+                } catch(Exception) {
+                    lock(weatherLock) {
+                        if(query==Active.LocationQuery) WeatherStatus="Offline. Retrying in 2 minutes";
+                    }
+                    wait=2*60000;
+                }
+            }
+            WaitHandle.WaitAny(signals,wait);
         }
     }
 
-    // Match the configured USB serial number to its Windows composite device.
-    static string Port() {
+    // Only enumerate native ESP32 USB serial devices. Never probe unrelated COM ports.
+    internal static Dictionary<string,string> Displays() {
+        var connected=new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase);
         const string root=@"SYSTEM\CurrentControlSet\Enum\USB\VID_303A&PID_1001";
-        using(RegistryKey board=Registry.LocalMachine.OpenSubKey(root+@"\"+deviceId))
+        using(RegistryKey boards=Registry.LocalMachine.OpenSubKey(root))
         using(RegistryKey ports=Registry.LocalMachine.OpenSubKey(root+"&MI_00")) {
-            if(board==null || ports==null) return null;
-            string id=board.GetValue("ContainerID") as string;
-            if(String.IsNullOrEmpty(id)) return null;
+            if(boards==null || ports==null) return connected;
+            string[] names=SerialPort.GetPortNames();
+            var containers=new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase);
             foreach(string sub in ports.GetSubKeyNames())
             using(RegistryKey entry=ports.OpenSubKey(sub)) {
-                if(entry==null || id!=(string)entry.GetValue("ContainerID")) continue;
+                if(entry==null) continue;
+                string id=entry.GetValue("ContainerID") as string;
                 using(RegistryKey settings=entry.OpenSubKey("Device Parameters")) {
-                    if(settings==null) continue;
+                    if(settings==null || String.IsNullOrEmpty(id)) continue;
                     string name=settings.GetValue("PortName") as string;
-                    if(Array.IndexOf(SerialPort.GetPortNames(),name)>=0) return name;
+                    if(Array.IndexOf(names,name)>=0) containers[id]=name;
                 }
             }
+            foreach(string sub in boards.GetSubKeyNames())
+            using(RegistryKey board=boards.OpenSubKey(sub)) {
+                string serial=LinkSettings.NormalizeSerial(sub);
+                if(board==null || serial==null) continue;
+                string id=board.GetValue("ContainerID") as string;
+                if(!String.IsNullOrEmpty(id) && containers.ContainsKey(id)) connected[serial]=containers[id];
+            }
         }
-        return null;
+        return connected;
+    }
+
+    static string Port(string serial) {
+        string port;
+        return serial!=null && Displays().TryGetValue(serial,out port)?port:null;
     }
 
     static string Exchange(SerialPort p,string request,string prefix) {
@@ -163,22 +207,25 @@ internal class Horizon {
         throw new TimeoutException();
     }
     static void Report(string s) {
-        if(status==s) return;
-        status=s;
+        if(Status==s) return;
+        Status=s;
         try { File.WriteAllText(statusFile,DateTime.Now.ToString("s")+" "+s); } catch(IOException) {}
     }
+
     static void Stream() {
+        WaitHandle[] signals={quit,deviceChanged};
         while(!quit.WaitOne(0)) {
             try {
-                string port=Port();
-                if(port==null) Report("Display disconnected");
+                string serial=Active.SerialNumber;
+                string port=Port(serial);
+                if(port==null) Report(serial==null?"Select a display":"Display disconnected");
                 else using(SerialPort p=new SerialPort(port,115200)) {
                     p.ReadTimeout=1800;p.WriteTimeout=800;p.DtrEnable=false;p.RtsEnable=false;
                     p.Open();
                     Exchange(p,"HORIZON?","HORIZON/1 ");
                     string[] pages={"Clock","System","Graphics","Weather"};
                     DateTime sent=DateTime.MinValue;
-                    while(!quit.WaitOne(0)) {
+                    while(!quit.WaitOne(0) && serial==Active.SerialNumber) {
                         var started=System.Diagnostics.Stopwatch.StartNew();
                         string packet=Sample();
                         string ack=Exchange(p,packet,"OK "+sequence+" ");
@@ -191,74 +238,139 @@ internal class Horizon {
                             File.WriteAllText(Path.Combine(folder,"weather.txt"),DateTime.Now.ToString("s")+" "+confirmation);
                         }
                         Report("Live on "+port+" | "+pages[page]);
-                        quit.WaitOne(Math.Max(0,1000-(int)started.ElapsedMilliseconds));
+                        WaitHandle.WaitAny(signals,Math.Max(0,1000-(int)started.ElapsedMilliseconds));
                     }
+                    continue;
                 }
-            } catch(Exception ex) {Report("Retrying | "+ex.GetType().Name);}
-            quit.WaitOne(2500);
+            } catch(Exception ex) { Report("Retrying | "+ex.GetType().Name); }
+            WaitHandle.WaitAny(signals,2500);
         }
     }
 
-    [STAThread] static int Main(string[] args) {
-        ServicePointManager.SecurityProtocol=SecurityProtocolType.Tls12;
-        Directory.CreateDirectory(folder);
-        var deviceFile=Path.Combine(folder,"device.txt");
-        if(!File.Exists(deviceFile)) {
-            MessageBox.Show("Run windows\\Install.ps1 to pair your display.","Tiny Horizon Link");
-            return 1;
+    static readonly string shortcut=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Startup),"Horizon ESP32LCD.lnk");
+    internal static bool StartAtLogin { get {return File.Exists(shortcut);} }
+
+    static void SetStartup(bool enable) {
+        if(enable==StartAtLogin) return;
+        if(!enable) {File.Delete(shortcut);return;}
+        dynamic shell=Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell"));
+        dynamic link=shell.CreateShortcut(shortcut);
+        try {
+            link.TargetPath=Application.ExecutablePath;
+            link.WorkingDirectory=folder;
+            link.Description="Tiny Horizon Link";
+            link.Save();
+        } finally {
+            Marshal.FinalReleaseComObject(link);
+            Marshal.FinalReleaseComObject(shell);
         }
-        deviceId=File.ReadAllText(deviceFile).Trim();
-        var settings=Path.Combine(folder,"location.txt");
-        if(File.Exists(settings)) {
-            var coordinates=File.ReadAllLines(settings);
-            double lat,lon;
-            if(coordinates.Length==2 &&
-                Double.TryParse(coordinates[0],NumberStyles.Float,CultureInfo.InvariantCulture,out lat) &&
-                Double.TryParse(coordinates[1],NumberStyles.Float,CultureInfo.InvariantCulture,out lon) &&
-                Math.Abs(lat)<=90 && Math.Abs(lon)<=180) {
-                location=String.Format(CultureInfo.InvariantCulture,"latitude={0}&longitude={1}",lat,lon);
+    }
+
+    internal static void Apply(LinkSettings next,bool startup) {
+        bool wasEnabled=StartAtLogin;
+        SetStartup(startup);
+        try {next.Save(folder);}
+        catch {SetStartup(wasEnabled);throw;}
+        LinkSettings previous=Active;
+        lock(weatherLock) {
+            Active=next;
+            if(previous.LocationQuery!=next.LocationQuery) {
+                forecast=null;
+                WeatherStatus=next.WeatherEnabled?"Updating forecast...":"Weather off";
+                weatherChanged.Set();
             }
         }
+        if(previous.SerialNumber!=next.SerialNumber) deviceChanged.Set();
+    }
+
+    static SettingsForm window;
+    static void OpenSettings() {
+        if(window==null || window.IsDisposed) {
+            window=new SettingsForm(Apply);
+            window.Show();
+        }
+        if(window.WindowState==FormWindowState.Minimized) window.WindowState=FormWindowState.Normal;
+        window.Activate();
+    }
+
+    static void Configure(string[] args) {
+        int serial=Array.IndexOf(args,"--serial");
+        int weather=Array.IndexOf(args,"--weather");
+        if(serial>=0) {
+            Active.SerialNumber=LinkSettings.NormalizeSerial(args[serial+1]);
+            if(Active.SerialNumber==null) throw new ArgumentException("Invalid display serial number.");
+        }
+        if(weather>=0) {
+            Active.Latitude=args[weather+1]; Active.Longitude=args[weather+2];
+            Active.Place="";
+            Active.WeatherEnabled=true;
+            if(Active.LocationQuery==null) throw new ArgumentException("Invalid weather coordinates.");
+        }
+        if(Active.SerialNumber!=null && (serial>=0 || weather>=0 ||
+            !File.Exists(Path.Combine(folder,"settings.json")))) Active.Save(folder);
+        if(Array.IndexOf(args,"--startup")>=0) SetStartup(true);
+    }
+
+    static int Run(string[] args) {
+        ServicePointManager.SecurityProtocol=SecurityProtocolType.Tls12;
+        Directory.CreateDirectory(folder);
+        Active=LinkSettings.Load(folder);
         if(args.Length>0 && args[0]=="--test") {
             Sample();Thread.Sleep(1050);
-            string packet=Sample();
-            Console.WriteLine(Port()+" "+packet);
-            Console.WriteLine(location==null?"Weather disabled":Fetch());
+            Console.WriteLine(Port(Active.SerialNumber)+" "+Sample());
+            Console.WriteLine(Active.LocationQuery==null?"Weather disabled":Fetch(Active.LocationQuery));
             if(nvml) nvmlShutdown();
             return 0;
         }
         bool first;
-        using(Mutex mutex=new Mutex(true,@"Local\HorizonESP32LCD",out first)) {
-            if(!first) return 0;
-            Application.EnableVisualStyles();
-            using(Icon icon=TrayIcon())
-            using(NotifyIcon tray=new NotifyIcon())
-            using(ContextMenuStrip menu=new ContextMenuStrip())
-            using(var refresh=new System.Windows.Forms.Timer()) {
-                var title=menu.Items.Add("Tiny Horizon Link");title.Enabled=false;
-                menu.Items.Add("Weather by Open-Meteo",null,delegate {
-                    System.Diagnostics.Process.Start("https://open-meteo.com/");
-                });
-                menu.Items.Add("Exit",null,delegate { Application.Exit(); });
-                tray.Icon=icon;tray.ContextMenuStrip=menu;
-                tray.Text="Tiny Horizon Link";tray.Visible=true;
-                refresh.Interval=500;
-                refresh.Tick+=delegate {
-                    title.Text=status;
-                    string tip="Tiny Horizon Link | "+status;
-                    tray.Text=tip.Substring(0,Math.Min(63,tip.Length));
-                };
-                refresh.Start();
-                var worker=new Thread(Stream);worker.IsBackground=true;worker.Start();
-                if(location!=null) {
+        using(var show=new EventWaitHandle(false,EventResetMode.AutoReset,@"Local\TinyHorizonSettings",out first)) {
+            if(!first) {show.Set();return 0;}
+            using(var mutex=new Mutex(true,@"Local\HorizonESP32LCD",out first)) {
+                if(!first) throw new InvalidOperationException("Exit the previous version of Link from the tray first.");
+                Configure(args);
+                if(Active.LocationQuery!=null) WeatherStatus="Updating forecast...";
+                using(var icon=System.Drawing.Icon.ExtractAssociatedIcon(Application.ExecutablePath))
+                using(NotifyIcon tray=new NotifyIcon())
+                using(ContextMenuStrip menu=new ContextMenuStrip())
+                using(var refresh=new System.Windows.Forms.Timer()) {
+                    var title=menu.Items.Add("Tiny Horizon Link");title.Enabled=false;
+                    menu.Items.Add("Settings...",null,delegate { OpenSettings(); });
+                    menu.Items.Add("Weather by Open-Meteo",null,delegate {
+                        System.Diagnostics.Process.Start("https://open-meteo.com/");
+                    });
+                    menu.Items.Add("Exit",null,delegate { Application.Exit(); });
+                    tray.Icon=icon;tray.ContextMenuStrip=menu;
+                    tray.DoubleClick+=delegate { OpenSettings(); };
+                    tray.Text="Tiny Horizon Link";tray.Visible=true;
+                    refresh.Interval=500;
+                    refresh.Tick+=delegate {
+                        if(show.WaitOne(0)) OpenSettings();
+                        title.Text=Status;
+                        string tip="Tiny Horizon Link | "+Status;
+                        tray.Text=tip.Substring(0,Math.Min(63,tip.Length));
+                        if(window!=null && !window.IsDisposed) window.UpdateStatus();
+                    };
+                    refresh.Start();
+                    var worker=new Thread(Stream);worker.IsBackground=true;worker.Start();
                     var weatherWorker=new Thread(ForecastWorker);weatherWorker.IsBackground=true;weatherWorker.Start();
+                    if(Active.SerialNumber==null || Array.IndexOf(args,"--settings")>=0) OpenSettings();
+                    Application.Run();
+                    tray.Visible=false;
+                    quit.Set();
+                    if(worker.Join(3000) && nvml) nvmlShutdown();
                 }
-                Application.Run();
-                tray.Visible=false;
-                quit.Set();
-                if(worker.Join(3000) && nvml) nvmlShutdown();
             }
         }
         return 0;
+    }
+
+    [STAThread] static int Main(string[] args) {
+        Application.EnableVisualStyles();
+        Application.SetCompatibleTextRenderingDefault(false);
+        try {return Run(args);}
+        catch(Exception ex) {
+            MessageBox.Show(ex.Message,"Tiny Horizon Link",MessageBoxButtons.OK,MessageBoxIcon.Warning);
+            return 1;
+        }
     }
 }

@@ -10,6 +10,8 @@ Backups/
 *.local.*
 device.txt
 location.txt
+settings.json
+settings.json.*.tmp
 status.txt
 weather.txt
 *.sha256
