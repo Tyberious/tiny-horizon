@@ -24,18 +24,22 @@ Swipe left or right to change pages. Swipe right from the clock to jump to the f
 You’ll need the **V2 board** (V2 case sticker or Rev1.1 PCB), a USB data cable and a 64-bit Windows PC. V1 uses different display wiring. This source release targets a specific 16 MiB Waveshare factory layout.
 
 1. Follow the [installation and recovery guide](INSTALL.md) to build the firmware, back up the original flash and verify the partition layout. **Avoid Arduino Upload and merged flash images.** They can overwrite the factory app.
-2. Install **Tiny Horizon Link**, the Windows tray app, using your board’s USB serial number. Weather and automatic startup are optional.
-3. Look for the mountain icon in the Windows notification area. Hover over it to check the connection and current page. Right-click to exit.
+2. Run `.\windows\Install.ps1` from the project root in PowerShell. **Tiny Horizon Link** opens Settings on first use. Select your display, optionally enable weather and startup at sign-in, then choose **Save changes**.
+3. Double-click the mountain icon in the Windows notification area or right-click it and select **Settings**. Check the USB connection and forecast status or change your preferences without reinstalling.
+
+[Preview the Windows settings window](assets/link-settings.png)
 
 ## How it works
 
 The ESP32 draws every frame, handles gestures and keeps time on its hardware clock. Tiny Horizon Link syncs the clock and sends a checksummed USB message once per second. PC metrics stay local. NVIDIA readings use NVML device 0. Unsupported counters show dashes.
 
-If you enable weather, Link requests a forecast for your coordinates from [Open-Meteo](https://open-meteo.com/) every 15 minutes. You can use approximate city coordinates. The board itself needs no Wi-Fi credentials. No SD card is required.
+Search for a city or postal code in Settings, or enter approximate coordinates. Searches go to [Open-Meteo](https://open-meteo.com/en/docs/geocoding-api) using location data from [GeoNames](https://www.geonames.org/). With weather enabled, Link sends the selected coordinates to Open-Meteo every 15 minutes for a forecast. The board itself needs no Wi-Fi credentials. No SD card is required.
 
 If the USB feed stops, the stats pages show an offline message after five seconds. The clock keeps running while powered. After 30 minutes without weather, the temperature disappears and the clock uses a 6 AM to 7 PM daytime fallback. The forecast expires after one hour.
 
 ## Development
+
+Build the Windows app without installing it with `.\windows\Install.ps1 -BuildOnly`. Run `.\tests\settings.ps1` to check preferences, migration, validation and the settings window. Add `-Online` to exercise a sample postal-code lookup and forecast. Add `-Preview settings.local.png` to render the window using sample data.
 
 The portable renderer lives in [Horizon/dashboard.h](Horizon/dashboard.h). The [Arduino sketch](Horizon/Horizon.ino) handles the hardware and [Tiny Horizon Link](windows/Horizon.cs) supplies data.
 

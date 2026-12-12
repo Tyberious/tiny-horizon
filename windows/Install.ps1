@@ -1,37 +1,43 @@
 param(
-    [Parameter(Mandatory)][ValidatePattern('^([A-Fa-f0-9]{2}:){5}[A-Fa-f0-9]{2}$')][string]$SerialNumber,
+    [ValidatePattern('^([A-Fa-f0-9]{2}:){5}[A-Fa-f0-9]{2}$')][string]$SerialNumber,
     [ValidateRange(-90,90)][double]$Latitude,
     [ValidateRange(-180,180)][double]$Longitude,
-    [switch]$StartAtLogin
+    [switch]$StartAtLogin,
+    [switch]$BuildOnly
 )
 $ErrorActionPreference='Stop'
 if ($PSBoundParameters.ContainsKey('Latitude') -xor $PSBoundParameters.ContainsKey('Longitude')) {
-    throw 'Supply both latitude and longitude or omit both to skip weather.'
+    throw 'Supply both latitude and longitude or omit both to keep existing weather settings.'
 }
+
 $dir=Join-Path $env:LOCALAPPDATA 'ESP32LCD'
-New-Item -ItemType Directory -Path $dir -Force | Out-Null
 $exe=Join-Path $dir 'Horizon.exe'
-$src=Join-Path $PSScriptRoot 'Horizon.cs'
+$build=Join-Path $PSScriptRoot '..\build'
+New-Item -ItemType Directory -Path $build -Force | Out-Null
+$output=Join-Path $build 'Horizon.exe'
 $compiler=Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
-& $compiler /nologo /optimize+ /platform:x64 /target:winexe /reference:System.Web.Extensions.dll /out:$exe $src
-if($LASTEXITCODE -ne 0) {throw 'Compilation failed. Exit the old tray app before reinstalling.'}
-$SerialNumber | Set-Content -LiteralPath (Join-Path $dir 'device.txt') -Encoding ascii
-$location=Join-Path $dir 'location.txt'
-if ($PSBoundParameters.ContainsKey('Latitude')) {
+$files=@('Horizon.cs','SettingsForm.cs','LinkSettings.cs') | ForEach-Object { Join-Path $PSScriptRoot $_ }
+$icon=Join-Path $PSScriptRoot 'link.ico'
+$banner=Join-Path $PSScriptRoot 'landscape.png'
+& $compiler /nologo /optimize+ /platform:x64 /target:winexe /reference:System.Web.Extensions.dll /reference:Microsoft.CSharp.dll "/win32icon:$icon" "/resource:$banner,landscape.png" "/out:$output" @files
+if($LASTEXITCODE -ne 0) {throw 'Tiny Horizon Link failed to compile.'}
+if($BuildOnly) { Get-Item -LiteralPath $output; return }
+
+if(Get-Process -Name Horizon -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $exe }) {
+    throw 'Exit the running Tiny Horizon Link tray app before installing.'
+}
+New-Item -ItemType Directory -Path $dir -Force | Out-Null
+Copy-Item -LiteralPath $output -Destination $exe -Force
+$launch=@{FilePath=$exe; WorkingDirectory=$dir; WindowStyle='Normal'}
+$arguments=@()
+if($SerialNumber) { $arguments+='--serial'; $arguments+=$SerialNumber }
+if($PSBoundParameters.ContainsKey('Latitude')) {
     $culture=[Globalization.CultureInfo]::InvariantCulture
-    @($Latitude.ToString($culture),$Longitude.ToString($culture)) | Set-Content -LiteralPath $location -Encoding ascii
-} else {
-    Set-Content -LiteralPath $location -Value '' -Encoding ascii
+    $arguments+='--weather'
+    $arguments+=$Latitude.ToString('0.########',$culture)
+    $arguments+=$Longitude.ToString('0.########',$culture)
 }
-if ($StartAtLogin) {
-    $startup=[Environment]::GetFolderPath('Startup')
-    $shortcut=(New-Object -ComObject WScript.Shell).CreateShortcut((Join-Path $startup 'Horizon ESP32LCD.lnk'))
-    $shortcut.TargetPath=$exe
-    $shortcut.WorkingDirectory=$dir
-    $shortcut.Description='Send PC stats and clock to Tiny Horizon over USB'
-    $shortcut.Save()
-}
-Start-Process -FilePath $exe -WorkingDirectory $dir -WindowStyle Hidden
-Start-Sleep -Seconds 5
-Get-Process -Name Horizon | Select-Object Id,Path
-if (Test-Path (Join-Path $dir 'status.txt')) { Get-Content -LiteralPath (Join-Path $dir 'status.txt') }
+if($StartAtLogin) { $arguments+='--startup' }
+if($arguments.Count -gt 0) { $launch.ArgumentList=$arguments }
+else { $launch.ArgumentList='--settings' }
+Start-Process @launch

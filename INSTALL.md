@@ -29,7 +29,7 @@ $board = @("--chip","esp32s3","--port",$port,"--baud","921600")
 & $py -m esptool @board read-mac
 ```
 
-Confirm ESP32-S3, 16 MB flash, secure boot disabled and flash encryption disabled. Record the MAC shown by esptool for the Windows installer. Keep this board connected throughout.
+Confirm ESP32-S3, 16 MB flash, secure boot disabled and flash encryption disabled. Record the MAC shown by esptool so you can identify the display in Settings. Keep this board connected throughout.
 
 Create a fresh private backup directory for this board. The images can contain Wi-Fi credentials. Never publish them.
 
@@ -57,17 +57,33 @@ The screen should show the clock or a sync prompt. The first startup can take a 
 
 ## 4. Pair Tiny Horizon Link
 
-Use the same PC and a 64-bit Windows installation with .NET Framework 4.8. Replace the sample serial number with the MAC from step 2. For weather, substitute your own approximate city coordinates. The example uses New York City.
+Use 64-bit Windows with .NET Framework 4.8. In PowerShell, run the installer from the project root. It compiles and launches the tray app under `%LOCALAPPDATA%\ESP32LCD`.
+
+```powershell
+.\windows\Install.ps1
+```
+
+Settings opens on first use. To reopen it, double-click the mountain icon in the notification area or right-click it and choose **Settings**.
+
+1. Pick a display from the list. To use the MAC from step 2, select **Enter serial manually**.
+2. Enable weather, type a city or postal code and select **Search**. Pick a match if several appear. You can also enter coordinates manually using a period as the decimal separator.
+3. Choose whether to start Link when you sign in. Select **Save changes** to apply your choices immediately. Settings stays open and shows **Saved** until you edit again. Select **Close** when finished.
+
+Settings shows the connection and weather status. Disabling weather stops new forecast requests. The board can keep showing the last temperature for 30 minutes and forecast for up to an hour after the last update. Some earlier firmware builds have a fixed place name that stays on screen even when you change the forecast location.
+
+### Updating the Windows app
+
+Exit Link from the tray menu, then rerun `.\windows\Install.ps1`. This step requires no firmware update. Link imports existing `device.txt` and `location.txt` settings and saves preferences in `%LOCALAPPDATA%\ESP32LCD\settings.json`. Keep this file private. The sign-in option controls the `Horizon ESP32LCD.lnk` shortcut in `shell:startup`.
+
+For scripted installs, the original options still work. Omitted options preserve existing settings. Replace these example values with your own.
 
 ```powershell
 .\windows\Install.ps1 -SerialNumber "AA:BB:CC:DD:EE:FF" -Latitude 40.71 -Longitude -74.01 -StartAtLogin
 ```
 
-Omitting both coordinates disables weather. Omit `-StartAtLogin` to skip shortcut creation. The installer compiles and launches the companion under `%LOCALAPPDATA%\ESP32LCD`. To change settings, exit the app from its tray menu and rerun the installer. Remove `Horizon ESP32LCD.lnk` from `shell:startup` to disable an existing sign-in shortcut.
-
 If the clock runs but stats are offline, check the USB cable, serial number and port availability. The app expects the native Espressif USB Serial/JTAG interface. The tray tooltip reports connection state. Local files `status.txt` and `weather.txt` contain the most recent status change and forecast acknowledgment.
 
-## Updates and rollback
+## Firmware updates and rollback
 
 Exit the tray app first. In a new PowerShell session, set `$py`, `$port`, `$board` and `$backup` as above using **the original backup folder for this exact device**. Verify the board MAC before writing.
 
