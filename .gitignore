@@ -13,6 +13,7 @@ location.txt
 settings.json
 settings.json.*.tmp
 status.txt
+link-health.txt
 weather.txt
 *.sha256
 .env

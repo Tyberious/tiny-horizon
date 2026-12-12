@@ -11,6 +11,7 @@
 
 using namespace horizon;
 static State ui;
+static PendingAction pending;
 static uint16_t *frame, *sky, *stripe;
 static esp_lcd_panel_io_handle_t lcd;
 static SemaphoreHandle_t done;
@@ -113,9 +114,11 @@ bool initPanel() {
 void flushPanel() {
     const uint8_t columns[]={0,0,0,H-1};
     for(int x=0;x<W;x+=64) {
-        int k=0;
-        for(int i=x;i<x+64;++i) for(int j=H-1;j>=0;--j)
-            stripe[k++]=__builtin_bswap16(frame[j*W+i]);
+        // Read contiguous spans from PSRAM. The rotated writes stay in fast internal RAM.
+        for(int j=H-1;j>=0;--j) {
+            const uint16_t *row=frame+j*W+x;
+            for(int i=0;i<64;++i) stripe[i*H+H-1-j]=__builtin_bswap16(row[i]);
+        }
         command(0x2a,columns,4);
         ESP_ERROR_CHECK(esp_lcd_panel_io_tx_color(lcd,x?0x32003c00:0x32002c00,stripe,H*64*2));
         if(xSemaphoreTake(done,pdMS_TO_TICKS(500))!=pdTRUE) ESP.restart();
@@ -128,16 +131,26 @@ void paint(uint32_t now) {
     gmtime_r(&wall,&ui.local);
     bool night=ui.night(now);
     int code=ui.fresh(now)?ui.wx.code:0;
-    int key=code+100*int(night);
-    if(scene!=key) {Canvas{sky}.landscape(night,code);scene=key;}
+    bool media=ui.page==4;
+    int key=code+100*int(night)+200*int(media);
+    if(scene!=key) {Canvas{sky}.landscape(night,code,media);scene=key;}
     ui.paint(Canvas{frame},now,sky);
     flushPanel();
     dirty=false;
 }
 
+void navigate(int dx) {
+    ui.swipe(dx);
+    pending.action=Action::None;
+    ui.media={};ui.titleMoving=false;ui.volumeDirection=0;
+    dirty=true;
+}
+
 void touch(uint32_t now) {
-    static uint32_t last=0,down=0;
-    static int start=-1,endX=0,up=0;
+    static uint32_t last=0;
+    static Gesture gesture;
+    static bool tracking=false;
+    static int up=0;
     if(now-last<12) return;
     last=now;
     const uint8_t cmd[]={0xb5,0xab,0xa5,0x5a,0,0,0,0x0e,0,0,0};
@@ -151,30 +164,60 @@ void touch(uint32_t now) {
     int rawX=((a[2]&15)<<8)|a[3], rawY=((a[4]&15)<<8)|a[5];
     if(a[0]==0 && a[1]==1 && rawX<=640 && rawY<=172 && (a[2]>>6)!=1) {
         presses++;
-        int x=bound(639-rawX,0,639);
-        if(start<0) {start=x;down=now;}
-        endX=x;up=0;
-    } else if(start>=0 && ++up>=2) {
-        if(now-down>650 && abs(start-endX)<35) {
+        int x=bound(639-rawX,0,639),y=bound(171-rawY,0,171);
+        if(!tracking) {
+            gesture.begin(x,y,now,ui.media.fresh(now)?ui.media.token:0);
+            tracking=true;
+        }
+        gesture.move(x,y);up=0;
+    } else if(tracking && ++up>=2) {
+        Action a=gesture.release(now,ui.page==4 && ui.live(now),ui.media);
+        if(a==Action::Brightness) {
             brightness=(brightness+1)%3;
             applyLight();
-        } else ui.swipe(endX-start);
-        taps++;dirty=true;start=-1;
+        } else if(a==Action::Forward || a==Action::Back) {
+            navigate(a==Action::Forward?-60:60);
+        } else if(a!=Action::None) {
+            pending.put(a,ui.media.token,now);
+        }
+        taps++;dirty=true;tracking=false;
     }
 }
 
 void serialInput(uint32_t now) {
-    static char line[100];
+    static char line[256];
     static size_t n=0;
+    static bool invalid=false;
     static uint32_t lastRTC=0;
     while(Serial.available()) {
         int ch=Serial.read();
         if(ch=='\r') continue;
         if(ch!='\n') {
-            if(n<sizeof(line)-1) line[n++]=ch;
+            if(ch<32 || ch>126 || n>=sizeof(line)-1) invalid=true;
+            else line[n++]=ch;
             continue;
         }
         line[n]=0; n=0;
+        if(invalid) {invalid=false;continue;}
+        if(!strncmp(line,"MD1 ",4)) {
+            Media next={};unsigned poll;
+            if(!parseMedia(line,poll,next)) continue;
+            Action a=pending.take(next.token,now);
+            if(ui.page!=4 || !ui.live(now)) a=Action::None;
+            else {
+                if(!ui.media.fresh(now)) a=Action::None;
+                if(ui.updateMedia(next,now)) dirty=true;
+                if(a==Action::Up || a==Action::Down) {
+                    ui.volumeDirection=a==Action::Up?1:-1;
+                    ui.volumeTime=now;
+                    dirty=true;
+                }
+            }
+            char reply[48];
+            snprintf(reply,sizeof reply,"MDOK %u %u %s",poll,next.token,mediaCommand(a));
+            Serial.printf("%s*%04X\n",reply,crc16(reply));
+            continue;
+        }
         if(!strncmp(line,"WX1 ",4)) {
             Weather w;
             if(parseWeather(line,w)) {
@@ -193,7 +236,7 @@ void serialInput(uint32_t now) {
             continue;
         }
         if(!strcmp(line,"HORIZON?")) {
-            Serial.printf("HORIZON/1 page=%d frames=%lu touch=%lu taps=%lu rtc=%lld live=%d\n",
+            Serial.printf("HORIZON/1 page=%d frames=%lu touch=%lu taps=%lu rtc=%lld live=%d media=1\n",
                 ui.page,frames,touchReads,taps,(long long)rtcTime(),ui.live(now));
             continue;
         }
@@ -206,7 +249,9 @@ void serialInput(uint32_t now) {
         }
         ui.sample(now,s);
         if(ui.page==1 || ui.page==2 || adjust) dirty=true;
-        Serial.printf("OK %u %d\n",seq,ui.page);
+        // Old versions of Link index a four-element array with this field.
+        if(ui.page==4) Serial.printf("OK %u 0 MEDIA\n",seq);
+        else Serial.printf("OK %u %d\n",seq,ui.page);
     }
 }
 
@@ -236,15 +281,19 @@ void loop() {
     static uint32_t lastKey=0;
     static bool held=false;
     if(!digitalRead(0)) {
-        if(!held && now-lastKey>220) {ui.swipe(-60);dirty=true;lastKey=now;}
+        if(!held && now-lastKey>220) {navigate(-60);lastKey=now;}
         held=true;
     } else held=false;
     touch(now);serialInput(now);
     time_t wall=time(nullptr);
     if(ui.weatherTime && now-ui.weatherTime>=3600000) ui.weatherTime=0;
-    if(prev!=wall || online!=ui.live(now)) dirty=true;
+    bool scrolling=ui.page==4 && ui.titleMoving && ui.titleStep(now)>0;
+    if((prev!=wall && !scrolling) || online!=ui.live(now)) dirty=true;
     prev=wall;online=ui.live(now);
-    if(ui.page==0 && now-lastFrame>=(ui.fresh(now) && ui.wx.code>=51?100:180)) dirty=true;
+    uint32_t interval=ui.fresh(now) && ui.wx.code>=51?100:180;
+    if(scrolling) {
+        if(ui.titleStep(now)!=ui.titleStep(lastFrame)) dirty=true;
+    } else if((ui.page==0 || ui.page==4) && now-lastFrame>=interval) dirty=true;
     if(dirty) {paint(now);lastFrame=now;}
-    delay(3);
+    delay(scrolling?1:3);
 }

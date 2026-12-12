@@ -11,6 +11,7 @@ with (root.parent / "Horizon" / "glyphs.h").open("w") as out:
     print("struct Font { const Glyph *glyphs; const unsigned char *data; };", file=out)
     for name, size, chars, weight in [
         ("small", 16, symbols, 650), ("label", 21, symbols, 650),
+        ("track", 33, symbols, 650),
         ("value", 44, numbers, 650), ("big", 88, numbers, 600)
     ]:
         f = ImageFont.truetype(str(root / "SpaceGrotesk.ttf"), size)

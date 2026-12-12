@@ -57,7 +57,7 @@ The screen should show the clock or a sync prompt. The first startup can take a 
 
 ## 4. Pair Tiny Horizon Link
 
-Use 64-bit Windows with .NET Framework 4.8. In PowerShell, run the installer from the project root. It compiles and launches the tray app under `%LOCALAPPDATA%\ESP32LCD`.
+Use 64-bit Windows 10 version 1809 or later with .NET Framework 4.8. From 64-bit PowerShell, run the installer from the project root. It uses the Windows media metadata supplied with the OS and compiles and launches the tray app under `%LOCALAPPDATA%\ESP32LCD`.
 
 ```powershell
 .\windows\Install.ps1
@@ -73,7 +73,9 @@ Settings shows the connection and weather status. Disabling weather stops new fo
 
 ### Updating the Windows app
 
-Exit Link from the tray menu, then rerun `.\windows\Install.ps1`. This step requires no firmware update. Link imports existing `device.txt` and `location.txt` settings and saves preferences in `%LOCALAPPDATA%\ESP32LCD\settings.json`. Keep this file private. The sign-in option controls the `Horizon ESP32LCD.lnk` shortcut in `shell:startup`.
+Exit Link from the tray menu, then rerun `.\windows\Install.ps1`. The clock, metrics and forecast still work with earlier firmware. **Now Playing needs both the new firmware and Link.** Follow the update procedure below for a board already running Tiny Horizon. Link imports existing `device.txt` and `location.txt` settings and saves preferences in `%LOCALAPPDATA%\ESP32LCD\settings.json`. Keep this file private. The sign-in option controls the `Horizon ESP32LCD.lnk` shortcut in `shell:startup`.
+
+Swipe left from the clock while a supported player is open. If you see **No Media**, start playback on this PC and check whether the app appears in Windows media controls. Run `.\tests\media.ps1 -Live` to check what Windows exposes. If the screen stays on **Connecting**, verify both updates are installed and Link reports **Now Playing**. See [controls and player selection](README.md#now-playing).
 
 For scripted installs, the original options still work. Omitted options preserve existing settings. Replace these example values with your own.
 
@@ -82,6 +84,8 @@ For scripted installs, the original options still work. Omitted options preserve
 ```
 
 If the clock runs but stats are offline, check the USB cable, serial number and port availability. The app expects the native Espressif USB Serial/JTAG interface. The tray tooltip reports connection state. Local files `status.txt` and `weather.txt` contain the most recent status change and forecast acknowledgment.
+
+If **Connecting** interrupts playback, check `%LOCALAPPDATA%\ESP32LCD\link-health.txt`. It holds the latest connection event and counters since Link started. A missed reply increments `missed`. Link skips that update and continues on the same port. Three consecutive timeouts or a port error trigger a reconnect. A rising `reconnects` count means Link is trying to reopen the connection. The packet labels are `MD1` for media, `HZ1` for the clock and PC stats, and `WX1` for weather. The file contains no media metadata.
 
 ## Firmware updates and rollback
 
