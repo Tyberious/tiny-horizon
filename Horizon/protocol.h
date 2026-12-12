@@ -1,4 +1,5 @@
 #pragma once
+#include "media.h"
 #include "dashboard.h"
 namespace horizon {
 inline uint16_t crc16(const char *s) {
@@ -12,9 +13,46 @@ inline uint16_t crc16(const char *s) {
 inline bool validCRC(char *line) {
     char *star=strchr(line,'*');
     unsigned crc;
-    if(!star || strlen(star+1)!=4 || sscanf(star+1,"%4x",&crc)!=1) return false;
+    if(!star || strlen(star+1)!=4 || strspn(star+1,"0123456789ABCDEFabcdef")!=4 ||
+       sscanf(star+1,"%4x",&crc)!=1) return false;
     *star=0;
     return crc16(line)==crc;
+}
+// MD1 poll token flags elapsed duration index total|source|title|artist
+// Reject overflow, framing characters and any glyph not in the display atlas.
+inline bool mediaNumber(const char *&p,unsigned &value,unsigned limit,char sep) {
+    if(*p<'0' || *p>'9') return false;
+    unsigned n=0;
+    while(*p>='0' && *p<='9') {
+        unsigned digit=*p++-'0';
+        if(n>limit/10 || (n==limit/10 && digit>limit%10)) return false;
+        n=n*10+digit;
+    }
+    value=n;
+    return *p++==sep;
+}
+template<size_t N>
+inline bool mediaText(const char *&p,char (&out)[N],char sep) {
+    size_t n=strspn(p," ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-:/%+");
+    if(n>=N || p[n]!=sep) return false;
+    memcpy(out,p,n);out[n]=0;
+    p+=n+(sep?1:0);
+    return true;
+}
+inline bool parseMedia(char *line,unsigned &poll,Media &m) {
+    if(strncmp(line,"MD1 ",4) || !validCRC(line)) return false;
+    const char *p=line+4;
+    if(!mediaNumber(p,poll,UINT32_MAX,' ') || !poll ||
+       !mediaNumber(p,m.token,UINT32_MAX,' ') ||
+       !mediaNumber(p,m.flags,63,' ') ||
+       !mediaNumber(p,m.position,359999,' ') ||
+       !mediaNumber(p,m.duration,359999,' ') || m.position>m.duration ||
+       !mediaNumber(p,m.index,999,' ') ||
+       !mediaNumber(p,m.total,999,'|') || m.index>m.total ||
+       !mediaText(p,m.source,'|') || !mediaText(p,m.title,'|') || !mediaText(p,m.artist,0)) return false;
+    if(!m.token) return !m.index && !m.total && !m.duration && !(m.flags&~Media::Unavailable)
+        && !*m.source && !*m.title && !*m.artist;
+    return !m.has(Media::Unavailable) && m.index && *m.source && *m.title;
 }
 inline bool parseWeather(char *line,Weather &w) {
     if(!validCRC(line)) return false;

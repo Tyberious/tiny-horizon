@@ -68,7 +68,7 @@ internal class Horizon {
             "HZ1 {0} {1} {2} {3} {4} {5} {6} {7}",++sequence,local,cpu,ram,load,temperature,power,video);
         return Checksum(payload);
     }
-    static string Checksum(string payload) {
+    internal static string Checksum(string payload) {
         ushort crc=65535;
         foreach(char ch in payload) {
             crc^=(ushort)(ch<<8);
@@ -200,21 +200,59 @@ internal class Horizon {
     static string Exchange(SerialPort p,string request,string prefix) {
         p.WriteLine(request);
         var timer=System.Diagnostics.Stopwatch.StartNew();
-        while(timer.ElapsedMilliseconds<2000) {
+        while(timer.ElapsedMilliseconds<p.ReadTimeout) {
             string s=p.ReadLine().Trim();
             if(s.StartsWith(prefix,StringComparison.Ordinal)) return s;
         }
         throw new TimeoutException();
     }
+
+    // A delayed USB reply should cost one sample, not the whole connection.
+    // Never repeat an old poll. Its command may already have been consumed.
+    internal sealed class UsbStream {
+        readonly Func<string,string,string> send;
+        readonly Action<string> missed;
+        int failures;
+        internal UsbStream(Func<string,string,string> exchange,Action<string> onMiss) {
+            send=exchange;missed=onMiss;
+        }
+        internal string Request(string request,string prefix) {
+            try {
+                string reply=send(request,prefix);
+                failures=0;
+                return reply;
+            } catch(TimeoutException) {
+                missed(request.Substring(0,3));
+                if(++failures>=3) throw;
+                return null;
+            }
+        }
+    }
+
+    // Keep just the latest connection event and counters, never packet contents.
+    static int missedReplies,reconnects;
+    internal static void WriteDiagnostic(string path,string message) {
+        // A locked or read-only status file must not take down the serial worker.
+        try {File.WriteAllText(path,DateTime.Now.ToString("s")+" "+message);}
+        catch(IOException) {} catch(UnauthorizedAccessException) {}
+    }
+    static void LinkHealth(string reason) {
+        WriteDiagnostic(Path.Combine(folder,"link-health.txt"),
+            reason+" missed="+missedReplies+" reconnects="+reconnects);
+    }
     static void Report(string s) {
         if(Status==s) return;
         Status=s;
-        try { File.WriteAllText(statusFile,DateTime.Now.ToString("s")+" "+s); } catch(IOException) {}
+        WriteDiagnostic(statusFile,s);
     }
 
     static void Stream() {
         WaitHandle[] signals={quit,deviceChanged};
+        MediaLink media=null;
+        int retries=0;
+        LinkHealth("Started");
         while(!quit.WaitOne(0)) {
+            int retryDelay=2500;
             try {
                 string serial=Active.SerialNumber;
                 string port=Port(serial);
@@ -222,28 +260,56 @@ internal class Horizon {
                 else using(SerialPort p=new SerialPort(port,115200)) {
                     p.ReadTimeout=1800;p.WriteTimeout=800;p.DtrEnable=false;p.RtsEnable=false;
                     p.Open();
-                    Exchange(p,"HORIZON?","HORIZON/1 ");
+                    string hello=Exchange(p,"HORIZON?","HORIZON/1 ");
+                    bool supportsMedia=Array.IndexOf(hello.Split(' '),"media=1")>=0;
+                    p.ReadTimeout=300;
+                    p.WriteTimeout=350;
+                    var usb=new UsbStream((request,prefix)=>Exchange(p,request,prefix),
+                        kind=>{++missedReplies;LinkHealth("Timeout "+kind);});
+                    Func<string,string,string> exchange=usb.Request;
                     string[] pages={"Clock","System","Graphics","Weather"};
                     DateTime sent=DateTime.MinValue;
+                    bool playingPage=false;
                     while(!quit.WaitOne(0) && serial==Active.SerialNumber) {
                         var started=System.Diagnostics.Stopwatch.StartNew();
                         string packet=Sample();
-                        string ack=Exchange(p,packet,"OK "+sequence+" ");
-                        int page=Int32.Parse(ack.Split(' ')[2]);
+                        string ack=exchange(packet,"OK "+sequence+" ");
+                        if(ack!=null) {
+                            int page=Int32.Parse(ack.Split(' ')[2],CultureInfo.InvariantCulture);
+                            playingPage=supportsMedia && ack.EndsWith(" MEDIA",StringComparison.Ordinal);
+                            string name=playingPage?"Now Playing":page>=0 && page<pages.Length?pages[page]:"Display";
+                            Report("Live on "+port+" | "+name);
+                            retries=0;
+                        }
                         string weather; DateTime stamp;
                         lock(weatherLock) {weather=forecast;stamp=received;}
                         if(weather!=null && stamp!=sent && DateTime.UtcNow-stamp<TimeSpan.FromMinutes(16)) {
-                            string confirmation=Exchange(p,weather,"WXOK ");
-                            sent=stamp;
-                            File.WriteAllText(Path.Combine(folder,"weather.txt"),DateTime.Now.ToString("s")+" "+confirmation);
+                            string confirmation=exchange(weather,"WXOK ");
+                            if(confirmation!=null) {
+                                sent=stamp;
+                                WriteDiagnostic(Path.Combine(folder,"weather.txt"),confirmation);
+                            }
                         }
-                        Report("Live on "+port+" | "+pages[page]);
-                        WaitHandle.WaitAny(signals,Math.Max(0,1000-(int)started.ElapsedMilliseconds));
+                        // Keep stats at 1 Hz while giving the touch controls a shorter round trip.
+                        do {
+                            if(playingPage) {
+                                if(media==null) media=new MediaLink(new WindowsMedia(),quit);
+                                media.Poll(exchange);
+                            }
+                            int remaining=1000-(int)started.ElapsedMilliseconds;
+                            if(remaining<=0 || WaitHandle.WaitAny(signals,playingPage?Math.Min(125,remaining):remaining)
+                                !=WaitHandle.WaitTimeout) break;
+                        } while(playingPage && started.ElapsedMilliseconds<1000);
                     }
                     continue;
                 }
-            } catch(Exception ex) { Report("Retrying | "+ex.GetType().Name); }
-            WaitHandle.WaitAny(signals,2500);
+            } catch(Exception ex) {
+                ++reconnects;
+                LinkHealth("Reopen "+ex.GetType().Name);
+                Report("Retrying | "+ex.GetType().Name);
+                if(++retries<=2) retryDelay=250;
+            }
+            WaitHandle.WaitAny(signals,retryDelay);
         }
     }
 

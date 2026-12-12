@@ -14,8 +14,9 @@ try {
 
     $app = Join-Path $PSScriptRoot '..\windows'
     $previewExe = Join-Path $scratch 'SettingsPreview.exe'
-    $sources = @($model, "$app\SettingsForm.cs", "$app\Horizon.cs", "$PSScriptRoot\SettingsPreview.cs")
-    & $compiler /nologo /platform:x64 /reference:System.Web.Extensions.dll /reference:Microsoft.CSharp.dll /main:SettingsPreview "/win32icon:$app\link.ico" "/resource:$app\landscape.png,landscape.png" "/out:$previewExe" @sources
+    $mediaReferences = & "$app\MediaReferences.ps1"
+    $sources = @($model, "$app\SettingsForm.cs", "$app\Horizon.cs", "$app\Media.cs", "$app\WindowsMedia.cs", "$PSScriptRoot\SettingsPreview.cs")
+    & $compiler /nologo /platform:x64 /reference:System.Web.Extensions.dll /reference:Microsoft.CSharp.dll /main:SettingsPreview "/win32icon:$app\link.ico" "/resource:$app\landscape.png,landscape.png" "/out:$previewExe" @mediaReferences @sources
     if ($LASTEXITCODE -ne 0) { throw 'Settings UI tests failed to compile.' }
     if (!$Preview) { $Preview = Join-Path $scratch 'settings.png' }
     $options = @($Preview)

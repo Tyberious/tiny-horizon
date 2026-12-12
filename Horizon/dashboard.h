@@ -5,10 +5,14 @@
 #include <string.h>
 #include <time.h>
 #include "glyphs.h"
+#include "media.h"
 
 namespace horizon {
 using RGB = uint32_t;
 constexpr int W=640, H=172;
+// The USB protocol keeps the original page numbers, even with Media next to Clock.
+constexpr int pageOrder[]={0,4,1,2,3};
+constexpr int pageCount=sizeof pageOrder/sizeof pageOrder[0];
 constexpr RGB snow=0xf4f7ff, muted=0x9aadc7, ink=0x081326, mint=0x58edcc,
               iris=0xbba3ff, amber=0xffbc74, ice=0x6dcfff;
 inline int bound(int n,int a,int b) {return n<a?a:n>b?b:n;}
@@ -44,21 +48,30 @@ struct Canvas {
         box(x+r,y,w-2*r,h,c);
         disk(x+r,y+r,r,c); disk(x+w-r,y+r,r,c);
     }
+    const Glyph &glyph(const Font &f,char ch) {
+        return f.glyphs[(ch>=' ' && ch<='Z'?ch:' ')-32];
+    }
     int width(const Font &f,const char *s,int spacing=0) {
         int n=0;
-        while(*s) n+=f.glyphs[*s++-32].advance+spacing;
-        return n-spacing;
+        while(*s) n+=glyph(f,*s++).advance+spacing;
+        return n?n-spacing:0;
     }
-    int printAt(int x,int baseline,const Font &f,const char *s,RGB c,int spacing=0) {
+    int printAt(int x,int baseline,const Font &f,const char *s,RGB c,int spacing=0,
+                int left=0,int right=W) {
         for(;*s;s++) {
-            const Glyph &g=f.glyphs[*s-32];
+            const Glyph &g=glyph(f,*s);
             const Glyph &zero=f.glyphs['0'-32];
             int offset=(*s==':' && &f==&big)?zero.y+(zero.h-g.h)/2:g.y;
             const uint8_t *p=f.data+g.offset;
-            int k=0;
-            for(int j=0;j<g.h;++j) for(int i=0;i<g.w;++i,++k) {
-                int a=(p[k/2]>>((k&1)?0:4))&15;
-                if(a) blend(x+g.x+i,baseline+offset+j,c,a==15?256:a*17);
+            int origin=x+g.x;
+            if(origin<right && origin+g.w>left) {
+                int first=origin<left?left-origin:0;
+                int end=origin+g.w>right?right-origin:g.w;
+                for(int j=0;j<g.h;++j) for(int i=first;i<end;++i) {
+                    int k=j*g.w+i;
+                    int a=(p[k/2]>>((k&1)?0:4))&15;
+                    if(a) blend(origin+i,baseline+offset+j,c,a==15?256:a*17);
+                }
             }
             x+=g.advance+spacing;
         }
@@ -67,9 +80,21 @@ struct Canvas {
     void center(int x,int y,const Font &f,const char *s,RGB c,int spacing=0) {
         printAt(x-width(f,s,spacing)/2,y,f,s,c,spacing);
     }
+    int fit(int x,int baseline,const Font &f,const char *s,RGB c,int limit) {
+        if(width(f,s)<=limit) return printAt(x,baseline,f,s,c);
+        char text[100];
+        size_t n=0;
+        limit-=width(f,"...");
+        while(s[n] && n<sizeof(text)-4 && (limit-=glyph(f,s[n]).advance)>=0) {
+            text[n]=s[n]; ++n;
+        }
+        while(n && text[n-1]==' ') --n;
+        strcpy(text+n,"...");
+        return printAt(x,baseline,f,text,c);
+    }
 
     // Layered ridgelines, lake and pines, drawn once per change of light.
-    void landscape(bool night,int code=0) {
+    void landscape(bool night,int code=0,bool media=false) {
         unsigned seed=5123;
         auto rnd=[&](int n){seed=1664525*seed+1013904223;return int((seed>>9)%n);};
         RGB top=night?0x111842:0x35449c, mid=night?0x4455a0:0xee7c89;
@@ -91,11 +116,14 @@ struct Canvas {
             if(i%11==0) {blend(x,y-1,snow,150);blend(x,y+1,snow,150);
                           blend(x-1,y,snow,150);blend(x+1,y,snow,150);}
         }
-        const int sy=night?44:75;
-        if(!covered) for(int j=-67;j<=67;j++) for(int i=-67;i<=67;i++) {
+        // Restore the clear-day seed after the stars so terrain never changes with the sky.
+        seed=0xBEBB8890u;
+        const int sy=media?73:night?44:75;
+        if(media || !covered) for(int j=-67;j<=67;j++) for(int i=-67;i<=67;i++) {
             int d=i*i+j*j;
             if(d<4489) blend(445+i,sy+j,light,(4489-d)/58);
-            if(d<(night?441:1024) && (!night || (i-9)*(i-9)+(j+8)*(j+8)>361))
+            bool crescent=night && (i-9)*(i-9)+(j+8)*(j+8)<=361;
+            if(media?d<1225:(d<(night?441:1024) && !crescent))
                 dot(445+i,sy+j,light);
         }
         for(int k=0;k<24;k++) {
@@ -143,14 +171,14 @@ struct Canvas {
             }
         }
     }
-    void animate(uint32_t now,bool dark,int code) {
+    void animate(uint32_t now,bool dark,int code,bool ripples=true) {
         // Deterministic particles keep their paths even when frame timing varies.
         unsigned seed=127;
         auto rnd=[&](int n){seed=1664525*seed+1013904223;return int((seed>>9)%n);};
         int phase=now/100;
         for(int k=0;k<19;k++) {
             int x=383+rnd(110),y=115+rnd(41);
-            int a=50+int(43*sinf(phase*.20f+k*7));
+            int a=ripples?50+int(43*sinf(phase*.20f+k*7)):0;
             for(int i=0;i<3+k%10;i++) blend(x+i,y,dark?ice:0xffddaa,a);
         }
         if(code>=1) {
@@ -201,6 +229,11 @@ struct Weather {
 };
 struct State {
     Weather wx={};
+    Media media={};
+    uint32_t titleStart=0;
+    bool titleMoving=false;
+    uint32_t volumeTime=0;
+    int volumeDirection=0;
     uint32_t weatherTime=0;
     int page=0, count=0;
     Sample data[60]={};
@@ -219,7 +252,11 @@ struct State {
         return fresh(now)?!wx.daylight:(clockSet && (local.tm_hour<6 || local.tm_hour>=19));
     }
     void swipe(int dx) {
-        if(abs(dx)>=40) page=(page+(dx<0?1:3))%4;
+        if(abs(dx)<40) return;
+        for(int i=0;i<pageCount;i++) if(page==pageOrder[i]) {
+            page=pageOrder[(i+(dx<0?1:pageCount-1))%pageCount];
+            break;
+        }
     }
     static const char *condition(int code) {
         if(code<=1) return "CLEAR";
@@ -320,10 +357,122 @@ struct State {
             prev=y;
         }
     }
+    void skipButton(Canvas c,int direction,bool enabled) {
+        int x=445+98*direction;
+        for(int j=-27;j<=27;j++) for(int i=-27;i<=27;i++) {
+            int d=i*i+j*j;
+            if(d<=660) c.blend(x+i,66+j,0x040e28,201);
+            else if(d<=767) {
+                float r=sqrtf(d);
+                if(r<27.5f) c.blend(x+i,66+j,0x040e28,int((r>26.5f?27.5f-r:1)*201));
+                c.blend(x+i,66+j,snow,int(58*(1-fabsf(r-26.7f))));
+            }
+        }
+        RGB color=enabled?snow:0x687694;
+        c.box(x+9*direction-2,55,4,22,color);
+        for(int i=-10;i<6;i++) {
+            int h=10-(i+10)*10/16;
+            c.box(x+direction*i,66-h,1,h*2+1,color);
+        }
+    }
+    // A progress update from Link must not restart the title every 125 ms.
+    bool updateMedia(const Media &next,uint32_t now) {
+        bool changed=!media.fresh(now) || media.token!=next.token ||
+                     strcmp(media.title,next.title) || strcmp(media.artist,next.artist);
+        if(changed) titleStart=now;
+        bool redraw=changed || media.flags!=next.flags;
+        media=next;
+        media.received=now;
+        return redraw;
+    }
+    // Both scheduling and drawing use this clock. Never alternate between
+    // one- and two-pixel jumps or restart the scroll at the end of a pass.
+    uint32_t titleStep(uint32_t now) const {
+        uint32_t elapsed=now-titleStart;
+        return elapsed<=900?0:(elapsed-900)/33;
+    }
+    void drawTitle(Canvas c,uint32_t now,const char *title) {
+        const int left=24,right=300;
+        int width=c.width(track,title);
+        titleMoving=width>right-left;
+        if(!titleMoving) {
+            c.printAt(left,69,track,title,snow);
+            return;
+        }
+        // Round the gap to make the loop a whole number of two-pixel steps.
+        int period=(width+49)&~1;
+        int x=left-int((titleStep(now)*2)%period);
+        c.printAt(x,69,track,title,snow,0,left,right);
+        if(x+period<right) c.printAt(x+period,69,track,title,snow,0,left,right);
+    }
+    void mediaTime(Canvas c,unsigned sec,bool right) {
+        char text[16];
+        if(sec>=3600) snprintf(text,sizeof text,"%u:%02u:%02u",sec/3600,sec/60%60,sec%60);
+        else snprintf(text,sizeof text,"%u:%02u",sec/60,sec%60);
+        c.printAt(right?276-c.width(small,text):25,143,small,text,right?0xb2c8de:snow);
+    }
+    void mediaPage(Canvas c,uint32_t now) {
+        bool connected=live(now) && media.fresh(now);
+        bool active=connected && media.token;
+        bool playing=active && media.has(Media::Playing);
+        RGB accent=night(now)?mint:amber;
+        c.animate(now,night(now),fresh(now)?wx.code:0,playing);
+        for(int k=0;k<5;k++) {
+            int h=playing?12+2*int(3*sinf((now%60000)*(.004f+.0007f*k)+k*2)):4;
+            c.box(26+5*k,24-h/2,3,h,accent);
+        }
+        if(!active) {
+            titleMoving=false;
+            c.printAt(59,30,small,"MEDIA",accent,1);
+            const char *headline="NO MEDIA",*hint="PLAY MUSIC ON YOUR PC";
+            if(!live(now)) {headline="OFFLINE";hint="OPEN TINY HORIZON LINK";}
+            else if(!connected) {headline="CONNECTING";hint="WAITING FOR LINK";}
+            else if(media.has(Media::Unavailable)) {headline="UNAVAILABLE";hint="CHECK WINDOWS MEDIA";}
+            c.printAt(24,78,track,headline,snow);
+            c.printAt(25,112,small,hint,0xc4d3e8);
+            return;
+        }
+
+        char suffix[40];
+        if(media.total>1) snprintf(suffix,sizeof suffix,"  /  %s %u/%u",
+            media.has(Media::Pinned)?"PINNED":"AUTO",media.index,media.total);
+        else strcpy(suffix,playing?"  /  PLAYING":"  /  PAUSED");
+        int x=c.fit(59,30,small,media.source,accent,230-c.width(small,suffix));
+        c.printAt(x,30,small,suffix,accent);
+        const char *title=*media.title?media.title:"UNTITLED";
+        drawTitle(c,now,title);
+        const Font &font=c.width(label,media.artist)<=276?label:small;
+        c.fit(25,96,font,media.artist,0xc4d3e8,276);
+        if(media.duration) {
+            unsigned pos=media.position>media.duration?media.duration:media.position;
+            int elapsed=249*pos/media.duration;
+            c.box(26,115,249,3,0x475977);
+            c.box(26,115,elapsed,3,accent);
+            c.disk(26+elapsed,116,4,accent);
+            mediaTime(c,pos,false);
+            mediaTime(c,media.duration,true);
+        }
+        if(volumeDirection && now-volumeTime<900)
+            c.center(150,143,small,volumeDirection>0?"VOLUME +":"VOLUME -",accent);
+        else if(media.total>1) c.center(150,143,small,"TAP SOURCE",0xb2c8de);
+
+        skipButton(c,-1,media.has(Media::CanPrevious));
+        skipButton(c,1,media.has(Media::CanNext));
+        RGB color=media.has(Media::CanToggle)?ink:0x8093a6;
+        if(playing) {
+            c.box(434,53,7,26,color); c.box(449,53,7,26,color);
+        } else for(int i=-9;i<=12;i++) {
+            int h=12-(i+9)*12/21;
+            c.box(445+i,66-h,1,h*2+1,color);
+        }
+    }
     void paint(Canvas c,uint32_t now,const uint16_t *sky) {
         char s[64];
         bool online=live(now);
-        if(page==0) {
+        if(page==4) {
+            memcpy(c.buf,sky,W*H*2);
+            mediaPage(c,now);
+        } else if(page==0) {
             memcpy(c.buf,sky,W*H*2);
             c.animate(now,night(now),fresh(now)?wx.code:0);
             if(clockSet){
@@ -371,9 +520,9 @@ struct State {
                 weather(c,now);
             }
         }
-        for(int i=0;i<4;i++){
-            int x=290+i*20;
-            if(i==page) c.pill(x-7,158,15,4,snow); else c.disk(x,160,2,0x71819b);
+        for(int i=0;i<pageCount;i++){
+            int x=W/2+(i-pageCount/2)*20;
+            if(pageOrder[i]==page) c.pill(x-7,158,15,4,snow); else c.disk(x,160,2,0x71819b);
         }
     }
 };
